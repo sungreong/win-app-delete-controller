@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::{HKEY, RegKey};
@@ -34,79 +35,126 @@ const UNINSTALL_ROOTS: &[RegistryRoot] = &[
     },
 ];
 
-pub fn scan_installed_apps() -> Result<Vec<InstalledApp>, String> {
-    let mut apps = Vec::new();
-    let mut seen = HashSet::new();
-
-    for root in UNINSTALL_ROOTS {
-        scan_root(root, &mut apps, &mut seen)?;
-    }
-
-    apps.sort_by(|left, right| {
-        left.display_name
-            .to_lowercase()
-            .cmp(&right.display_name.to_lowercase())
-            .then_with(|| left.source_hive.cmp(&right.source_hive))
-    });
-
-    Ok(apps)
+#[derive(Default)]
+pub struct Scan {
+    pub apps: Vec<InstalledApp>,
+    // Record registration even when metadata is unreadable or the row is a duplicate.
+    pub registered: HashSet<String>,
+    pub unreadable: usize,
 }
 
-fn scan_root(
-    root: &RegistryRoot,
-    apps: &mut Vec<InstalledApp>,
-    seen: &mut HashSet<String>,
-) -> Result<(), String> {
-    let hive = RegKey::predef(root.hive);
-    let uninstall_key = match hive.open_subkey_with_flags(root.path, KEY_READ) {
-        Ok(key) => key,
-        Err(_) => return Ok(()),
+pub fn scan_installed_apps() -> Result<Scan, String> {
+    let mut scan = Scan::default();
+    let mut seen = HashSet::new();
+    let mut opened = 0;
+    for root in UNINSTALL_ROOTS {
+        let hive = RegKey::predef(root.hive);
+        let uninstall_key = match hive.open_subkey_with_flags(root.path, KEY_READ) {
+            Ok(key) => key,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                scan.unreadable += 1;
+                continue;
+            }
+        };
+        opened += 1;
+        for name in uninstall_key.enum_keys() {
+            let Ok(name) = name else {
+                scan.unreadable += 1;
+                break;
+            };
+            let registry_path = format!(r"{}\{}\{}", root.hive_label, root.path, name);
+            let id = registry_path.to_lowercase();
+            scan.registered.insert(id.clone());
+            let Ok(app_key) = uninstall_key.open_subkey_with_flags(&name, KEY_READ) else {
+                scan.unreadable += 1;
+                continue;
+            };
+            let Some(display_name) = get_string(&app_key, "DisplayName") else {
+                continue;
+            };
+            let no_remove = flag(&app_key, "NoRemove");
+            let uninstall_string = get_string(&app_key, "UninstallString").unwrap_or_default();
+            if uninstall_string.is_empty() && !no_remove {
+                continue;
+            }
+            let system = flag(&app_key, "SystemComponent");
+            if !seen.insert((
+                display_name.to_lowercase(),
+                uninstall_string.to_lowercase(),
+                no_remove,
+                system,
+            )) {
+                continue;
+            }
+            let mut app = InstalledApp::new(
+                id,
+                display_name,
+                get_string(&app_key, "Publisher"),
+                get_string(&app_key, "DisplayVersion"),
+                get_string(&app_key, "InstallLocation"),
+                get_dword(&app_key, "EstimatedSize"),
+                get_string(&app_key, "InstallDate"),
+                uninstall_string,
+                registry_path,
+                system,
+                no_remove,
+            );
+            app.launch = crate::launch::LaunchInfo::discover(
+                &app,
+                get_string(&app_key, "DisplayIcon").as_deref(),
+            );
+            scan.apps.push(app);
+        }
+    }
+    if opened == 0 {
+        return Err("Windows 앱 등록 정보를 읽을 수 없습니다.".into());
+    }
+    Ok(scan)
+}
+
+// A batch can stay open for minutes. Never run a stale registration after
+// another uninstaller changed or removed it.
+pub fn check_registration(target: &crate::uninstaller::UninstallTarget) -> std::io::Result<RegKey> {
+    let (hive, path) = target
+        .app_id
+        .split_once('\\')
+        .ok_or_else(|| std::io::Error::other("등록 경로가 없습니다."))?;
+    let hive = match hive {
+        "hklm" => HKEY_LOCAL_MACHINE,
+        "hkcu" => HKEY_CURRENT_USER,
+        _ => return Err(std::io::Error::other("등록 위치가 올바르지 않습니다.")),
     };
-
-    for subkey_name in uninstall_key.enum_keys().filter_map(Result::ok) {
-        let Ok(app_key) = uninstall_key.open_subkey_with_flags(&subkey_name, KEY_READ) else {
-            continue;
-        };
-
-        let Some(display_name) = get_string(&app_key, "DisplayName") else {
-            continue;
-        };
-        let Some(uninstall_string) = get_string(&app_key, "UninstallString") else {
-            continue;
-        };
-
-        if display_name.trim().is_empty() || uninstall_string.trim().is_empty() {
-            continue;
-        }
-
-        let dedupe_key = format!(
-            "{}|{}",
-            display_name.trim().to_lowercase(),
-            uninstall_string.trim().to_lowercase()
-        );
-        if !seen.insert(dedupe_key) {
-            continue;
-        }
-
-        let registry_path = format!(r"{}\{}\{}", root.hive_label, root.path, subkey_name);
-        let id = registry_path.to_lowercase();
-        apps.push(InstalledApp::new(
-            id,
-            display_name.trim().to_owned(),
-            get_string(&app_key, "Publisher"),
-            get_string(&app_key, "DisplayVersion"),
-            get_string(&app_key, "InstallLocation"),
-            get_dword(&app_key, "EstimatedSize"),
-            get_string(&app_key, "InstallDate"),
-            uninstall_string.trim().to_owned(),
-            registry_path,
-            root.hive_label.to_owned(),
-            get_dword(&app_key, "SystemComponent").unwrap_or(0) == 1,
-            get_dword(&app_key, "NoRemove").unwrap_or(0) == 1,
+    let key = RegKey::predef(hive).open_subkey_with_flags(path, KEY_READ)?;
+    if get_string(&key, "DisplayName").as_ref() != Some(&target.name)
+        || get_string(&key, "UninstallString").as_ref() != Some(&target.raw_command)
+        || flag(&key, "NoRemove") != target.restricted
+        || flag(&key, "SystemComponent") != target.system_component
+        || get_string(&key, "InstallLocation") != target.install_location
+    {
+        return Err(std::io::Error::other(
+            "앱 등록 정보가 바뀌었습니다. 새로고침 후 다시 확인하세요.",
         ));
     }
+    if target.restricted && protected(&key) {
+        return Err(std::io::Error::other(
+            "보호된 Windows 구성 요소이거나 MSI 항목입니다. 제한 설정을 유지합니다.",
+        ));
+    }
+    Ok(key)
+}
 
-    Ok(())
+pub fn protected(key: &RegKey) -> bool {
+    flag(key, "WindowsInstaller")
+        || flag(key, "SystemComponent")
+        || get_string(key, "ParentKeyName").is_some()
+        || get_string(key, "ReleaseType").is_some()
+}
+
+fn flag(key: &RegKey, name: &str) -> bool {
+    get_dword(key, name)
+        .map(|v| v != 0)
+        .unwrap_or_else(|| get_string(key, name).is_some_and(|s| s != "0"))
 }
 
 fn get_string(key: &RegKey, name: &str) -> Option<String> {

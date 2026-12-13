@@ -1,1274 +1,625 @@
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
-use std::time::{Duration, Instant};
+mod dialogs;
+mod maintenance_panel;
+mod style;
+mod table;
+#[cfg(test)]
+mod tests;
 
-use eframe::egui::{self, Color32, Label, RichText, ScrollArea, TextEdit, Vec2};
-
-use crate::installed_app::InstalledApp;
-use crate::scanner::scan_installed_apps;
-use crate::settings::AppSettings;
-use crate::uninstaller::{
-    UninstallEvent, UninstallReadiness, UninstallTarget, assess_uninstall_command,
-    spawn_elevated_uninstall, spawn_uninstall_queue,
+use crate::{
+    app_sort::SortKey,
+    catalog::{Catalog, FILTERS},
+    installed_app::format_size,
+    jobs::{Jobs, Phase},
+    launch::Open,
+    scanner::scan_installed_apps,
+    settings::AppSettings,
+    uninstaller::{
+        UninstallAttemptMode, UninstallEvent, UninstallReadiness, UninstallTarget,
+        spawn_uninstall_queue,
+    },
 };
+use eframe::egui::{self, Color32, Label, RichText, ScrollArea, Vec2};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+pub use style::configure_visuals;
+use style::*;
 
-const ROW_HEIGHT: f32 = 32.0;
-const SELECT_WIDTH: f32 = 46.0;
-const MIN_APP_WIDTH: f32 = 110.0;
-const MIN_PUBLISHER_WIDTH: f32 = 100.0;
-const MIN_VERSION_WIDTH: f32 = 78.0;
-const MAX_VERSION_WIDTH: f32 = 120.0;
-const MIN_INFO_WIDTH: f32 = 118.0;
-const MAX_INFO_WIDTH: f32 = 190.0;
-const MIN_TABLE_WIDTH: f32 = 420.0;
-const VERIFY_INTERVAL: Duration = Duration::from_secs(4);
-const VERIFY_WINDOW: Duration = Duration::from_secs(90);
-const OUTER_MARGIN_X: i8 = 14;
-const OUTER_MARGIN_Y: i8 = 10;
-const PAGINATION_RESERVED_HEIGHT: f32 = 42.0;
-const DETAILS_RESERVED_HEIGHT: f32 = 86.0;
-const JOBS_RESERVED_HEIGHT: f32 = 92.0;
-const FILTER_ALL_PUBLISHERS: &str = "";
-const FILTER_ALL_READINESS: &str = "all";
-const FILTER_SELECTABLE: &str = "selectable";
-const FILTER_VERIFIED: &str = "verified";
-const FILTER_SHELL: &str = "shell";
-const FILTER_UNSUPPORTED: &str = "unsupported";
-const FILTER_BLOCKED: &str = "blocked";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SortKey {
-    Name,
-    Publisher,
-    Version,
-    Size,
+struct ScanResult {
+    catalog: Catalog,
+    registered: std::collections::HashSet<String>,
+    unreadable: usize,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ColumnBoundary {
-    AppPublisher,
-    PublisherVersion,
-    VersionInfo,
+struct PendingScan {
+    started: Instant,
+    rx: Receiver<Result<ScanResult, String>>,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JobPhase {
-    Launching,
-    Running,
-    Verifying,
-    Failed,
-    VerifiedRemoved,
-    StillListed,
-}
-
-#[derive(Clone, Debug)]
-struct ActiveUninstall {
-    app_id: String,
-    name: String,
-    status: String,
-    phase: JobPhase,
-    pid: Option<u32>,
-    exit_code: Option<i32>,
-    verify_until: Option<Instant>,
-    next_verify_at: Option<Instant>,
-    verify_checks: u32,
-    elevation_required: bool,
-    retry_target: Option<UninstallTarget>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct TableLayout {
-    total: f32,
-    app: f32,
-    publisher: f32,
-    version: f32,
-    info: f32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ColumnWidths {
-    app: f32,
-    publisher: f32,
-    version: f32,
-    info: f32,
-}
-
-pub fn configure_visuals(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(24, 26, 29);
-    visuals.window_fill = Color32::from_rgb(28, 30, 34);
-    visuals.extreme_bg_color = Color32::from_rgb(18, 20, 23);
-    visuals.faint_bg_color = Color32::from_rgb(35, 38, 43);
-    visuals.override_text_color = Some(Color32::from_rgb(222, 225, 230));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 45, 51);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 63, 72);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(70, 92, 120);
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.global_style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
-    ctx.set_global_style(style);
+struct Review {
+    targets: Vec<UninstallTarget>,
+    mode: UninstallAttemptMode,
+    off_page: usize,
 }
 
 pub struct DeleteControllerApp {
-    apps: Vec<InstalledApp>,
-    assessments: HashMap<String, crate::uninstaller::UninstallAssessment>,
-    publishers: Vec<String>,
-    selected_ids: HashSet<String>,
+    catalog: Catalog,
     settings: AppSettings,
-    saved_settings: AppSettings,
+    saved: AppSettings,
+    save_at: Option<Instant>,
     settings_error: Option<String>,
-    scan_rx: Option<Receiver<Result<Vec<InstalledApp>, String>>>,
-    uninstall_tx: Sender<UninstallEvent>,
-    uninstall_rx: Receiver<UninstallEvent>,
-    confirm_targets: Option<Vec<UninstallTarget>>,
+    scan: Option<PendingScan>,
+    tx: Sender<UninstallEvent>,
+    rx: Receiver<UninstallEvent>,
+    review: Option<Review>,
+    maintenance: Option<maintenance_panel::Panel>,
     status: String,
-    is_scanning: bool,
-    active_launch_batches: usize,
-    jobs: Vec<ActiveUninstall>,
+    open_notice: Option<(String, Color32, Instant)>,
+    jobs: Jobs,
+    show_jobs: bool,
     page_index: usize,
-    sort_key: SortKey,
-    sort_descending: bool,
-    column_widths: Option<ColumnWidths>,
+    column_weights: [f32; 6],
+    scroll_to_top: bool,
 }
 
 impl DeleteControllerApp {
     pub fn new() -> Self {
-        let (uninstall_tx, uninstall_rx) = mpsc::channel();
-        let settings = AppSettings::load();
-        let mut app = Self {
-            apps: Vec::new(),
-            assessments: HashMap::new(),
-            publishers: Vec::new(),
-            selected_ids: HashSet::new(),
-            saved_settings: settings.clone(),
-            settings,
-            settings_error: None,
-            scan_rx: None,
-            uninstall_tx,
-            uninstall_rx,
-            confirm_targets: None,
-            status: "설치된 앱을 불러오는 중입니다.".to_owned(),
-            is_scanning: false,
-            active_launch_batches: 0,
-            jobs: Vec::new(),
-            page_index: 0,
-            sort_key: SortKey::Name,
-            sort_descending: false,
-            column_widths: None,
-        };
+        let mut app = Self::empty(AppSettings::load());
         app.start_scan();
         app
     }
+    fn empty(settings: AppSettings) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            saved: settings.clone(),
+            settings,
+            save_at: None,
+            settings_error: None,
+            tx,
+            rx,
+            scan: None,
+            catalog: Catalog::default(),
+            review: None,
+            maintenance: None,
+            status: String::new(),
+            open_notice: None,
+            jobs: Jobs::default(),
+            show_jobs: false,
+            page_index: 0,
+            column_weights: table::COLUMN_WEIGHTS,
+            scroll_to_top: false,
+        }
+    }
 
     fn start_scan(&mut self) {
+        if self.scan.is_some() || self.review.is_some() || self.maintenance.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
-        self.scan_rx = Some(rx);
-        self.is_scanning = true;
-        self.status = "설치된 앱을 불러오는 중입니다.".to_owned();
-
-        thread::spawn(move || {
-            let _ = tx.send(scan_installed_apps());
+        self.scan = Some(PendingScan {
+            started: Instant::now(),
+            rx,
         });
-    }
-
-    fn drain_scan(&mut self) {
-        let Some(rx) = &self.scan_rx else {
-            return;
-        };
-
-        let Ok(result) = rx.try_recv() else {
-            return;
-        };
-
-        self.is_scanning = false;
-        self.scan_rx = None;
-
-        match result {
-            Ok(apps) => {
-                self.apps = apps;
-                self.rebuild_cached_filters();
-                self.selected_ids
-                    .retain(|id| self.apps.iter().any(|app| &app.id == id));
-                self.refresh_job_verification();
-                self.status = format!("{}개의 제거 가능한 앱을 찾았습니다.", self.apps.len());
-            }
-            Err(error) => {
-                self.status = format!("앱 목록을 불러오지 못했습니다: {error}");
-            }
-        }
-    }
-
-    fn rebuild_cached_filters(&mut self) {
-        self.assessments = self
-            .apps
-            .iter()
-            .map(|app| {
-                (
-                    app.id.clone(),
-                    assess_uninstall_command(&app.uninstall_string),
-                )
-            })
-            .collect();
-
-        self.publishers = self
-            .apps
-            .iter()
-            .filter_map(|app| app.publisher.as_ref())
-            .filter(|publisher| !publisher.trim().is_empty())
-            .cloned()
-            .collect();
-        self.publishers
-            .sort_by_key(|publisher| publisher.to_lowercase());
-        self.publishers
-            .dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-
-        if !self.settings.publisher_filter.is_empty()
-            && !self
-                .publishers
-                .iter()
-                .any(|publisher| publisher == &self.settings.publisher_filter)
-        {
-            self.settings.publisher_filter.clear();
-        }
-    }
-
-    fn drain_uninstaller(&mut self) {
-        while let Ok(event) = self.uninstall_rx.try_recv() {
-            match event {
-                UninstallEvent::Launching {
-                    app_id,
-                    index,
-                    total,
-                    name,
-                } => {
-                    self.status = format!("[{index}/{total}] {name} 제거 창을 여는 중입니다.");
-                    self.upsert_job(
-                        app_id,
-                        name,
-                        JobPhase::Launching,
-                        "제거 명령 시작 준비 중".to_owned(),
-                        None,
-                        None,
-                        false,
-                        None,
-                    );
-                }
-                UninstallEvent::Launched { app_id, name, pid } => {
-                    self.status = format!("{name} 제거 프로세스 실행 중입니다. PID {pid}");
-                    self.upsert_job(
-                        app_id,
-                        name,
-                        JobPhase::Running,
-                        format!("실행 중 - PID {pid}"),
-                        Some(pid),
-                        None,
-                        false,
-                        None,
-                    );
-                }
-                UninstallEvent::Exited { app_id, name, code } => {
-                    let code_text = code
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "알 수 없음".to_owned());
-                    self.status = format!(
-                        "{name} 제거 명령 프로세스가 종료되었습니다. 삭제 여부를 자동 확인합니다."
-                    );
-                    self.upsert_job(
-                        app_id,
-                        name,
-                        JobPhase::Verifying,
-                        format!(
-                            "명령 프로세스 종료 - 코드 {code_text}, 목록 제거 여부 자동 확인 중"
-                        ),
-                        None,
-                        code,
-                        false,
-                        None,
-                    );
-                    if !self.is_scanning {
-                        self.start_scan();
-                    }
-                }
-                UninstallEvent::Failed {
-                    app_id,
-                    name,
-                    message,
-                    elevation_required,
-                    target,
-                } => {
-                    self.status = if elevation_required {
-                        format!("{name} 제거 명령에 관리자 권한이 필요합니다.")
-                    } else {
-                        format!("{name} 제거 명령 실행 실패")
-                    };
-                    self.upsert_job(
-                        app_id,
-                        name,
-                        JobPhase::Failed,
-                        if elevation_required {
-                            format!("관리자 권한 필요 - {message}")
-                        } else {
-                            format!("실패 - {message}")
-                        },
-                        None,
-                        None,
-                        elevation_required,
-                        target,
-                    );
-                }
-                UninstallEvent::Done => {
-                    self.active_launch_batches = self.active_launch_batches.saturating_sub(1);
-                    self.status = "제거 명령 실행 큐가 끝났습니다. 삭제 여부는 작업 상태에서 자동 확인됩니다."
-                        .to_owned();
-                }
-            }
-        }
-    }
-
-    fn upsert_job(
-        &mut self,
-        app_id: String,
-        name: String,
-        phase: JobPhase,
-        status: String,
-        pid: Option<u32>,
-        exit_code: Option<i32>,
-        elevation_required: bool,
-        retry_target: Option<UninstallTarget>,
-    ) {
-        if let Some(job) = self.jobs.iter_mut().find(|job| job.app_id == app_id) {
-            job.name = name;
-            job.phase = phase;
-            job.status = status;
-            if pid.is_some() {
-                job.pid = pid;
-            }
-            if exit_code.is_some() {
-                job.exit_code = exit_code;
-            }
-            if phase == JobPhase::Verifying {
-                let now = Instant::now();
-                job.verify_until = Some(now + VERIFY_WINDOW);
-                job.next_verify_at = Some(now);
-                job.verify_checks = 0;
-            }
-            job.elevation_required = elevation_required;
-            if retry_target.is_some() {
-                job.retry_target = retry_target;
-            }
-        } else {
-            let now = Instant::now();
-            let (verify_until, next_verify_at) = if phase == JobPhase::Verifying {
-                (Some(now + VERIFY_WINDOW), Some(now))
-            } else {
-                (None, None)
-            };
-            self.jobs.push(ActiveUninstall {
-                app_id,
-                name,
-                status,
-                phase,
-                pid,
-                exit_code,
-                verify_until,
-                next_verify_at,
-                verify_checks: 0,
-                elevation_required,
-                retry_target,
+        std::thread::spawn(move || {
+            let result = scan_installed_apps().map(|scan| ScanResult {
+                catalog: Catalog::new(scan.apps),
+                registered: scan.registered,
+                unreadable: scan.unreadable,
             });
-        }
-
-        if self.jobs.len() > 12 {
-            self.jobs.remove(0);
-        }
-    }
-
-    fn refresh_job_verification(&mut self) {
-        let now = Instant::now();
-        for job in &mut self.jobs {
-            if !matches!(job.phase, JobPhase::Verifying | JobPhase::StillListed) {
-                continue;
-            }
-
-            let still_listed = self.apps.iter().any(|app| app.id == job.app_id);
-            if still_listed {
-                job.verify_checks += 1;
-                if job.verify_until.is_some_and(|until| now <= until) {
-                    job.phase = JobPhase::Verifying;
-                    job.next_verify_at = Some(now + VERIFY_INTERVAL);
-                    job.status = format!(
-                        "아직 목록에 있음 - 제거 창 진행 중일 수 있어 자동 재확인 중 ({}회)",
-                        job.verify_checks
-                    );
-                } else {
-                    job.phase = JobPhase::StillListed;
-                    job.next_verify_at = None;
-                    job.status =
-                        "제거 완료를 확인하지 못함 - Windows 목록에 아직 남아 있음".to_owned();
-                }
-            } else {
-                job.phase = JobPhase::VerifiedRemoved;
-                job.next_verify_at = None;
-                job.status = "목록에서 제거 확인".to_owned();
-            }
-        }
-    }
-
-    fn schedule_verification_scans(&mut self) {
-        if self.is_scanning {
-            return;
-        }
-
-        let now = Instant::now();
-        let should_scan = self.jobs.iter().any(|job| {
-            job.phase == JobPhase::Verifying && job.next_verify_at.is_some_and(|next| now >= next)
-        });
-
-        if should_scan {
-            self.start_scan();
-        }
-    }
-
-    fn visible_indices(&self) -> Vec<usize> {
-        let terms = self
-            .settings
-            .query
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-
-        let mut indices = self
-            .apps
-            .iter()
-            .enumerate()
-            .filter_map(|(index, app)| {
-                let allowed_system =
-                    self.settings.include_system_components || !app.is_system_component;
-                let allowed_remove = self.settings.show_no_remove || !app.no_remove;
-                let allowed_publisher = self.settings.publisher_filter.is_empty()
-                    || app.publisher.as_deref() == Some(self.settings.publisher_filter.as_str());
-                let allowed_readiness = self.matches_readiness_filter(app);
-                let allowed =
-                    allowed_system && allowed_remove && allowed_publisher && allowed_readiness;
-                (allowed && app.matches_terms(&terms)).then_some(index)
-            })
-            .collect::<Vec<_>>();
-
-        self.sort_indices(&mut indices);
-        indices
-    }
-
-    fn selected_targets(&self) -> Vec<UninstallTarget> {
-        self.apps
-            .iter()
-            .filter(|app| {
-                self.selected_ids.contains(&app.id)
-                    && !app.no_remove
-                    && self.assessment_for(app).is_selectable()
-            })
-            .map(UninstallTarget::from)
-            .collect()
-    }
-
-    fn assessment_for(&self, app: &InstalledApp) -> crate::uninstaller::UninstallAssessment {
-        self.assessments
-            .get(&app.id)
-            .cloned()
-            .unwrap_or_else(|| assess_uninstall_command(&app.uninstall_string))
-    }
-
-    fn matches_readiness_filter(&self, app: &InstalledApp) -> bool {
-        let assessment = self.assessment_for(app);
-        match self.settings.uninstall_filter.as_str() {
-            FILTER_ALL_READINESS => true,
-            FILTER_SELECTABLE => !app.no_remove && assessment.is_selectable(),
-            FILTER_VERIFIED => !app.no_remove && assessment.status == UninstallReadiness::Verified,
-            FILTER_SHELL => !app.no_remove && assessment.status == UninstallReadiness::NeedsShell,
-            FILTER_UNSUPPORTED => assessment.status == UninstallReadiness::Unsupported,
-            FILTER_BLOCKED => app.no_remove,
-            _ => !app.no_remove && assessment.is_selectable(),
-        }
-    }
-
-    fn sort_indices(&self, indices: &mut [usize]) {
-        indices.sort_by(|left, right| {
-            let left_app = &self.apps[*left];
-            let right_app = &self.apps[*right];
-            let ordering = match self.sort_key {
-                SortKey::Name => compare_text(&left_app.display_name, &right_app.display_name),
-                SortKey::Publisher => {
-                    compare_text(left_app.publisher_text(), right_app.publisher_text())
-                }
-                SortKey::Version => compare_text(left_app.version_text(), right_app.version_text()),
-                SortKey::Size => {
-                    compare_option_u32(left_app.estimated_size_kb, right_app.estimated_size_kb)
-                }
-            }
-            .then_with(|| compare_text(&left_app.display_name, &right_app.display_name));
-
-            if self.sort_descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
+            let _ = tx.send(result);
         });
     }
 
-    fn start_uninstall(&mut self, targets: Vec<UninstallTarget>) {
-        for target in &targets {
-            self.selected_ids.remove(&target.app_id);
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some((_, _, until)) = &self.open_notice {
+            if Instant::now() >= *until {
+                self.open_notice = None;
+            } else {
+                ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+            }
         }
-
-        self.active_launch_batches += 1;
-        self.status = format!(
-            "{}개의 제거 창 실행을 백그라운드로 요청합니다.",
-            targets.len()
-        );
-        spawn_uninstall_queue(targets, self.uninstall_tx.clone());
+        while let Ok(event) = self.rx.try_recv() {
+            self.jobs.handle(event);
+        }
+        if let Some(scan) = &self.scan {
+            let started = scan.started;
+            let result = match scan.rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => Err("목록을 읽는 작업이 중단되었습니다.".into()),
+                Ok(result) => result,
+            };
+            self.scan = None;
+            for job in &mut self.jobs.entries {
+                let listed = result.as_ref().ok().and_then(|scan| {
+                    if scan.registered.contains(&job.target.app_id) {
+                        Some(true)
+                    } else if scan.unreadable == 0 {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+                job.verify(started, listed);
+            }
+            match result {
+                Ok(result) => {
+                    self.status = if result.unreadable > 0 {
+                        format!("등록 정보 {}건을 읽지 못했습니다.", result.unreadable)
+                    } else {
+                        String::new()
+                    };
+                    self.catalog.replace(result.catalog, &mut self.settings);
+                }
+                Err(err) => self.status = err,
+            }
+        }
+        if self.jobs.running {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if let Some(next) = self.jobs.entries.iter().filter_map(|j| j.next).min() {
+            if next <= Instant::now() {
+                self.start_scan();
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
+            }
+        }
     }
 
-    fn start_elevated_uninstall(&mut self, target: UninstallTarget) {
-        self.selected_ids.remove(&target.app_id);
-        self.active_launch_batches += 1;
-        self.status = format!(
-            "{} 제거 명령을 관리자 권한으로 다시 실행합니다.",
-            target.name
-        );
-        spawn_elevated_uninstall(target, self.uninstall_tx.clone());
-    }
-
-    fn save_settings_if_changed(&mut self) {
-        if self.settings == self.saved_settings {
+    fn save(&mut self) {
+        self.save_at = None;
+        if self.settings == self.saved {
             return;
         }
-
         match self.settings.save() {
             Ok(()) => {
-                self.saved_settings = self.settings.clone();
+                self.saved = self.settings.clone();
                 self.settings_error = None;
             }
-            Err(error) => {
-                self.settings_error = Some(format!("설정 저장 실패: {error}"));
-            }
+            Err(error) => self.settings_error = Some(format!("설정 저장 실패 · {error}")),
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui, visible_count: usize) {
-        let hidden_system_count = self
-            .apps
-            .iter()
-            .filter(|app| app.is_system_component)
-            .count();
-        let blocked_count = self.apps.iter().filter(|app| app.no_remove).count();
-        let runnable_count = self
-            .apps
-            .iter()
-            .filter(|app| !app.no_remove && self.assessment_for(app).is_selectable())
-            .count();
-        let unsupported_count = self
-            .apps
-            .iter()
-            .filter(|app| self.assessment_for(app).status == UninstallReadiness::Unsupported)
-            .count();
+    fn reset_filters(&mut self) {
+        self.settings.query.clear();
+        self.settings.publisher_filter.clear();
+        self.settings.uninstall_filter = "selectable".into();
+        self.settings.include_system_components = false;
+        self.settings.show_no_remove = true;
+    }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label("검색");
-            ui.add_sized(
-                [320.0, 28.0],
-                TextEdit::singleline(&mut self.settings.query)
-                    .hint_text("앱 이름, 게시자, 버전, 위치, 날짜"),
-            );
-
-            if ui
-                .add_enabled(!self.is_scanning, egui::Button::new("새로고침"))
-                .clicked()
-            {
-                self.start_scan();
-            }
-
-            let targets = self.selected_targets();
-            if ui
-                .add_enabled(!targets.is_empty(), egui::Button::new("선택 제거"))
-                .clicked()
-            {
-                self.confirm_targets = Some(targets);
-            }
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_label("게시자")
-                .selected_text(if self.settings.publisher_filter.is_empty() {
-                    "전체"
-                } else {
-                    self.settings.publisher_filter.as_str()
-                })
-                .width(220.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.settings.publisher_filter,
-                        FILTER_ALL_PUBLISHERS.to_owned(),
-                        "전체",
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let scanning = self.scan.is_some();
+        ui.horizontal(|ui| {
+            ui.set_height(38.0);
+            brand(ui);
+            ui.label(RichText::new("설치된 앱").size(24.0).strong());
+            ui.add_space(5.);
+            ui.label(muted(format!(
+                "전체 {}개   ·   제거 가능 {}개   ·   숨김 {}개",
+                self.catalog.apps.len(),
+                self.catalog.removable_count,
+                self.catalog.hidden_count
+            )))
+            .on_hover_text("전체 등록 항목 기준이며 숨김 앱도 포함합니다.");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("보기 옵션", |ui| {
+                    ui.checkbox(&mut self.settings.include_system_components, "숨김 앱 포함");
+                    ui.checkbox(
+                        &mut self.settings.show_no_remove,
+                        "전체 목록에 제거 제한 앱 표시",
                     );
-                    for publisher in &self.publishers {
-                        ui.selectable_value(
-                            &mut self.settings.publisher_filter,
-                            publisher.clone(),
-                            publisher,
-                        );
-                    }
-                });
-
-            egui::ComboBox::from_label("삭제 상태")
-                .selected_text(readiness_filter_label(&self.settings.uninstall_filter))
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for (value, label) in readiness_filter_options() {
-                        ui.selectable_value(
-                            &mut self.settings.uninstall_filter,
-                            value.to_owned(),
-                            label,
-                        );
-                    }
-                });
-
-            egui::ComboBox::from_label("페이지")
-                .selected_text(format!("{}개", self.settings.page_size))
-                .width(90.0)
-                .show_ui(ui, |ui| {
+                    ui.checkbox(&mut self.settings.show_details, "선택 상세 펼치기");
+                    ui.separator();
+                    ui.label(muted("페이지당 앱 수"));
                     for size in [25, 50, 100, 200] {
-                        ui.selectable_value(
-                            &mut self.settings.page_size,
-                            size,
-                            format!("{size}개"),
-                        );
+                        if ui
+                            .selectable_value(
+                                &mut self.settings.page_size,
+                                size,
+                                format!("{size}개"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("열 너비 초기화").clicked() {
+                        self.column_weights = table::COLUMN_WEIGHTS;
+                        ui.close();
                     }
                 });
-
-            ui.checkbox(
-                &mut self.settings.include_system_components,
-                "숨김 항목 포함",
-            );
-            ui.checkbox(&mut self.settings.show_no_remove, "제거 제한 항목 표시");
-            ui.checkbox(&mut self.settings.show_details, "선택 상세");
+                let refresh = ui
+                    .add_enabled(
+                        !scanning,
+                        egui::Button::new(if scanning {
+                            "불러오는 중"
+                        } else {
+                            "새로고침"
+                        }),
+                    )
+                    .on_hover_text("F5");
+                if refresh.clicked()
+                    || (self.review.is_none()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)))
+                {
+                    self.start_scan();
+                }
+                if scanning {
+                    ui.spinner();
+                }
+            });
         });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "전체 {}개 / 표시 {visible_count}개 / 선택 {}개 / 제거 가능 {runnable_count}개",
-                self.apps.len(),
-                self.selected_ids.len()
-            ));
-            ui.separator();
-            ui.label(format!(
-                "숨김 {hidden_system_count}개 / 제거 제한 {blocked_count}개 / 실행 불가 {unsupported_count}개"
-            ));
-
-            if let Some(error) = &self.settings_error {
-                ui.separator();
-                ui.colored_label(Color32::LIGHT_RED, error);
+        ui.add_space(9.);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 472.).max(180.);
+            let id = ui.make_persistent_id("search");
+            let focus = self.review.is_none()
+                && self.maintenance.is_none()
+                && !self.show_jobs
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F));
+            let active = ui.memory(|m| m.has_focus(id));
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke((1., if active { ACCENT } else { LINE }))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 0))
+                .show(ui, |ui| {
+                    ui.set_width(width - 22.);
+                    search_icon(ui);
+                    let response = ui.add_sized(
+                        [width - 110., 34.],
+                        egui::TextEdit::singleline(&mut self.settings.query)
+                            .id(id)
+                            .frame(egui::Frame::NONE)
+                            .vertical_align(egui::Align::Center)
+                            .hint_text("앱 이름, 게시자, 경로로 검색"),
+                    );
+                    if focus {
+                        response.request_focus();
+                    }
+                    if self.settings.query.is_empty() {
+                        ui.label(muted("Ctrl+F").size(12.));
+                    } else if ui.small_button("지우기").clicked()
+                        || (active && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                    {
+                        self.settings.query.clear();
+                        response.request_focus();
+                    }
+                });
+            let publisher = &mut self.settings.publisher_filter;
+            egui::ComboBox::from_id_salt("publisher")
+                .width(150.)
+                .truncate()
+                .selected_text(if publisher.is_empty() {
+                    "모든 게시자"
+                } else {
+                    publisher.as_str()
+                })
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(publisher.is_empty(), "모든 게시자")
+                        .clicked()
+                    {
+                        publisher.clear();
+                    }
+                    for p in &self.catalog.publishers {
+                        if ui
+                            .selectable_label(p.eq_ignore_ascii_case(publisher), p)
+                            .clicked()
+                        {
+                            publisher.clone_from(p);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("게시자 필터");
+            let filter = &mut self.settings.uninstall_filter;
+            egui::ComboBox::from_id_salt("filter")
+                .width(108.)
+                .selected_text(
+                    FILTERS
+                        .iter()
+                        .find(|(v, _)| v == filter)
+                        .unwrap_or(&FILTERS[0])
+                        .1,
+                )
+                .show_ui(ui, |ui| {
+                    for (value, label) in FILTERS {
+                        ui.selectable_value(filter, value.to_owned(), label);
+                    }
+                })
+                .response
+                .on_hover_text("제거 상태 필터");
+            let sort = &mut self.settings.sort;
+            let arrow = if sort.descending { "↓" } else { "↑" };
+            egui::ComboBox::from_id_salt("sort")
+                .width(102.)
+                .selected_text(format!("{} {arrow}", sort.key.label()))
+                .show_ui(ui, |ui| {
+                    for key in SortKey::ALL {
+                        if ui.selectable_label(sort.key == key, key.label()).clicked() {
+                            *sort = key.default_sort();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button(format!("{} · 방향 전환", sort.direction_label()))
+                        .clicked()
+                    {
+                        sort.descending = !sort.descending;
+                    }
+                })
+                .response
+                .on_hover_text("정렬 기준과 방향");
+            if ui
+                .add_sized(
+                    [ui.available_width().max(64.), 32.],
+                    egui::Button::new("초기화"),
+                )
+                .on_hover_text("검색어와 필터 초기화")
+                .clicked()
+            {
+                self.reset_filters();
             }
         });
     }
 
-    fn selection_bar(&mut self, ui: &mut egui::Ui, visible_indices: &[usize]) {
+    fn footer(&mut self, ui: &mut egui::Ui, page: &[usize], total: usize) {
+        let size = self.settings.page_size;
+        let pages = total.div_ceil(size).max(1);
+        let old = self.page_index;
         ui.horizontal(|ui| {
-            if ui.button("현재 페이지 선택").clicked() {
-                for index in visible_indices {
-                    let app = &self.apps[*index];
-                    if !app.no_remove && self.assessment_for(app).is_selectable() {
-                        self.selected_ids.insert(app.id.clone());
+            ui.set_height(34.);
+            let start = size * old;
+            if let Some((message, color, _)) = &self.open_notice {
+                ui.add_sized(
+                    [ui.available_width().min(460.), 26.],
+                    Label::new(RichText::new(message).color(*color)).truncate(),
+                )
+                .on_hover_text(message);
+            } else if let Some(error) = self
+                .settings_error
+                .as_ref()
+                .or_else(|| (!self.status.is_empty()).then_some(&self.status))
+            {
+                ui.add_sized(
+                    [ui.available_width().min(350.), 26.],
+                    Label::new(RichText::new(error).color(AMBER)).truncate(),
+                )
+                .on_hover_text(error);
+            } else {
+                ui.label(muted(if total == 0 {
+                    "검색 결과 없음".into()
+                } else {
+                    format!("{}–{} / {total}개", start + 1, start + page.len())
+                }));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (label, index) in [
+                    ("끝", pages - 1),
+                    ("다음", (old + 1).min(pages - 1)),
+                    ("이전", old.saturating_sub(1)),
+                    ("처음", 0),
+                ] {
+                    if label == "이전" {
+                        ui.label(format!("{} / {pages}", old + 1));
+                    }
+                    if ui
+                        .add_enabled(index != old, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.page_index = index;
                     }
                 }
-            }
-
-            if ui.button("선택 해제").clicked() {
-                self.selected_ids.clear();
-            }
-
-            if self.is_scanning {
-                ui.spinner();
-            }
-
-            ui.label(&self.status);
+            });
         });
-    }
-
-    fn clamp_page(&mut self, total_count: usize) {
-        let page_count = page_count(total_count, self.settings.page_size);
-        if self.page_index >= page_count {
-            self.page_index = page_count.saturating_sub(1);
+        if old != self.page_index {
+            self.scroll_to_top = true;
+            ui.ctx().request_repaint();
         }
-    }
-
-    fn paged_indices(&self, visible_indices: &[usize]) -> Vec<usize> {
-        let start = self.page_index * self.settings.page_size;
-        let end = (start + self.settings.page_size).min(visible_indices.len());
-        if start >= visible_indices.len() {
-            Vec::new()
-        } else {
-            visible_indices[start..end].to_vec()
+        let count = self.catalog.selected.len();
+        let outside = count
+            - page
+                .iter()
+                .filter(|&&i| self.catalog.selected.contains(&self.catalog.apps[i].id))
+                .count();
+        let mut kb = 0u64;
+        let mut unknown = 0;
+        for app in self.catalog.selected_apps() {
+            if let Some(n) = app.estimated_size_kb {
+                kb += u64::from(n);
+            } else {
+                unknown += 1;
+            }
         }
-    }
-
-    fn pagination_bar(&mut self, ui: &mut egui::Ui, total_count: usize) {
-        let page_count = page_count(total_count, self.settings.page_size);
-        let start = if total_count == 0 {
-            0
-        } else {
-            self.page_index * self.settings.page_size + 1
-        };
-        let end = ((self.page_index + 1) * self.settings.page_size).min(total_count);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{start}-{end} / {total_count}개, {} / {page_count} 페이지",
-                self.page_index + 1
-            ));
-            if ui
-                .add_enabled(self.page_index > 0, egui::Button::new("처음"))
-                .clicked()
-            {
-                self.page_index = 0;
-            }
-            if ui
-                .add_enabled(self.page_index > 0, egui::Button::new("이전"))
-                .clicked()
-            {
-                self.page_index = self.page_index.saturating_sub(1);
-            }
-            if ui
-                .add_enabled(self.page_index + 1 < page_count, egui::Button::new("다음"))
-                .clicked()
-            {
-                self.page_index += 1;
-            }
-            if ui
-                .add_enabled(self.page_index + 1 < page_count, egui::Button::new("끝"))
-                .clicked()
-            {
-                self.page_index = page_count.saturating_sub(1);
-            }
-        });
-    }
-
-    fn apps_table(&mut self, ui: &mut egui::Ui, visible_indices: &[usize]) {
-        let layout = self.table_layout(ui.available_width(), ui.spacing().item_spacing.x);
-        self.table_header(ui, layout);
-
-        let job_reserved_height = if self.jobs.is_empty() {
-            0.0
-        } else {
-            JOBS_RESERVED_HEIGHT
-        };
-        let detail_reserved_height = if self.settings.show_details && !self.selected_ids.is_empty()
-        {
-            DETAILS_RESERVED_HEIGHT
-        } else {
-            0.0
-        };
-        let table_height = (ui.available_height()
-            - PAGINATION_RESERVED_HEIGHT
-            - job_reserved_height
-            - detail_reserved_height)
-            .max(180.0);
-
-        ScrollArea::vertical()
-            .id_salt("apps_table_scroll")
-            .auto_shrink([false; 2])
-            .max_height(table_height)
+        egui::Frame::new()
+            .fill(SURFACE)
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                egui::Grid::new("apps_table_grid")
-                    .num_columns(4)
-                    .spacing([ui.spacing().item_spacing.x, 0.0])
-                    .min_col_width(0.0)
-                    .show(ui, |ui| {
-                        for index in visible_indices {
-                            self.app_row(ui, *index, layout);
-                            ui.end_row();
+                ui.horizontal(|ui| {
+                    ui.set_height(36.);
+                    if count == 0 {
+                        ui.label(muted("앱을 선택하거나 오른쪽 상태를 눌러 진단하세요."));
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{count}개 선택"))
+                                .color(ACCENT)
+                                .strong(),
+                        );
+                        if outside > 0 {
+                            ui.colored_label(AMBER, format!("화면 밖 {outside}개"));
                         }
-                    });
-            });
-    }
-
-    fn table_layout(&mut self, available_width: f32, item_spacing: f32) -> TableLayout {
-        let total = available_width.max(MIN_TABLE_WIDTH);
-        let gaps = item_spacing * 4.0;
-        let content = (total - gaps).max(0.0);
-        let remaining = (content - SELECT_WIDTH).max(0.0);
-
-        let default_widths = default_column_widths(remaining);
-        let mut widths = self.column_widths.unwrap_or(default_widths);
-        widths = fit_column_widths(widths, remaining);
-        self.column_widths = Some(widths);
-
-        TableLayout {
-            total,
-            app: widths.app,
-            publisher: widths.publisher,
-            version: widths.version,
-            info: widths.info,
-        }
-    }
-
-    fn table_header(&mut self, ui: &mut egui::Ui, layout: TableLayout) {
-        ui.horizontal(|ui| {
-            ui.set_width(layout.total);
-            Self::header_label(ui, SELECT_WIDTH, "선택");
-            let app = self.header_sort_button(ui, layout.app, "앱", SortKey::Name);
-            self.column_resize_handle(ui, app.rect, ColumnBoundary::AppPublisher);
-            let publisher =
-                self.header_sort_button(ui, layout.publisher, "게시자", SortKey::Publisher);
-            self.column_resize_handle(ui, publisher.rect, ColumnBoundary::PublisherVersion);
-            let version = self.header_sort_button(ui, layout.version, "버전", SortKey::Version);
-            self.column_resize_handle(ui, version.rect, ColumnBoundary::VersionInfo);
-            self.header_sort_button(ui, layout.info, "크기/설치일", SortKey::Size);
-        });
-        ui.separator();
-    }
-
-    fn app_row(&mut self, ui: &mut egui::Ui, index: usize, layout: TableLayout) {
-        let app = &self.apps[index];
-        let app_id = app.id.clone();
-        let display_name = app.display_name.clone();
-        let uninstall_string = app.uninstall_string.clone();
-        let publisher = app.publisher_text().to_owned();
-        let version = app.version_text().to_owned();
-        let location = app.location_text().to_owned();
-        let size = app.size_text();
-        let install_date = app.install_date_text();
-        let info = app.info_text();
-        let assessment = self.assessment_for(app);
-        let source_hive = app.source_hive.clone();
-        let registry_path = app.registry_path.clone();
-        let can_select = !app.no_remove && assessment.is_selectable();
-
-        let mut selected = self.selected_ids.contains(&app_id);
-        let response = ui.add_enabled_ui(can_select, |ui| {
-            ui.add_sized(
-                [SELECT_WIDTH, ROW_HEIGHT],
-                egui::Checkbox::without_text(&mut selected),
-            )
-        });
-
-        if response.inner.changed() {
-            if selected {
-                self.selected_ids.insert(app_id.clone());
-            } else {
-                self.selected_ids.remove(&app_id);
-            }
-        }
-
-        let name = if !can_select {
-            RichText::new(display_name.clone()).weak()
-        } else {
-            RichText::new(display_name.clone())
-        };
-        let app_hover = format!(
-            "{display_name}\n검증: {} - {}\n위치: {location}\n원본: {source_hive} - {registry_path}\n명령: {uninstall_string}",
-            assessment.label(),
-            assessment.detail
-        );
-        Self::rich_text_cell(ui, layout.app, name, &app_hover);
-        Self::text_cell(ui, layout.publisher, &publisher, &publisher);
-        Self::text_cell(ui, layout.version, &version, &version);
-        Self::text_cell(
-            ui,
-            layout.info,
-            &info,
-            &format!(
-                "검증: {} - {}\n크기: {size}\n설치일: {install_date}\n원본: {source_hive}\n위치: {location}",
-                assessment.label(),
-                assessment.detail
-            ),
-        );
-    }
-
-    fn header_label(ui: &mut egui::Ui, width: f32, text: &str) {
-        ui.add_sized(
-            [width, ROW_HEIGHT],
-            Label::new(RichText::new(text).strong()).truncate(),
-        );
-    }
-
-    fn header_sort_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        text: &str,
-        sort_key: SortKey,
-    ) -> egui::Response {
-        let indicator = if self.sort_key == sort_key {
-            if self.sort_descending { " v" } else { " ^" }
-        } else {
-            ""
-        };
-
-        let response = ui.add_sized(
-            [width, ROW_HEIGHT],
-            egui::Button::new(RichText::new(format!("{text}{indicator}")).strong()),
-        );
-
-        if response.clicked() {
-            if self.sort_key == sort_key {
-                self.sort_descending = !self.sort_descending;
-            } else {
-                self.sort_key = sort_key;
-                self.sort_descending = matches!(sort_key, SortKey::Size);
-            }
-            self.page_index = 0;
-        }
-
-        response
-    }
-
-    fn column_resize_handle(
-        &mut self,
-        ui: &mut egui::Ui,
-        left_rect: egui::Rect,
-        boundary: ColumnBoundary,
-    ) {
-        let handle_rect = egui::Rect::from_min_max(
-            egui::pos2(left_rect.right() - 4.0, left_rect.top()),
-            egui::pos2(left_rect.right() + 4.0, left_rect.bottom()),
-        );
-        let id = ui.make_persistent_id(("column_resize", boundary));
-        let response = ui.interact(handle_rect, id, egui::Sense::drag());
-
-        if response.hovered() || response.dragged() {
-            ui.output_mut(|output| {
-                output.cursor_icon = egui::CursorIcon::ResizeHorizontal;
-            });
-        }
-
-        if response.dragged() {
-            let delta = ui.input(|input| input.pointer.delta().x);
-            if delta.abs() > 0.0 {
-                self.adjust_column_width(boundary, delta);
-            }
-        }
-    }
-
-    fn adjust_column_width(&mut self, boundary: ColumnBoundary, delta: f32) {
-        let Some(mut widths) = self.column_widths else {
-            return;
-        };
-
-        match boundary {
-            ColumnBoundary::AppPublisher => {
-                let applied = clamp_pair_delta(
-                    widths.app,
-                    widths.publisher,
-                    delta,
-                    MIN_APP_WIDTH,
-                    MIN_PUBLISHER_WIDTH,
-                );
-                widths.app += applied;
-                widths.publisher -= applied;
-            }
-            ColumnBoundary::PublisherVersion => {
-                let applied = clamp_pair_delta(
-                    widths.publisher,
-                    widths.version,
-                    delta,
-                    MIN_PUBLISHER_WIDTH,
-                    MIN_VERSION_WIDTH,
-                );
-                widths.publisher += applied;
-                widths.version -= applied;
-            }
-            ColumnBoundary::VersionInfo => {
-                let applied = clamp_pair_delta(
-                    widths.version,
-                    widths.info,
-                    delta,
-                    MIN_VERSION_WIDTH,
-                    MIN_INFO_WIDTH,
-                );
-                widths.version += applied;
-                widths.info -= applied;
-            }
-        }
-
-        self.column_widths = Some(widths);
-    }
-
-    fn text_cell(ui: &mut egui::Ui, width: f32, text: &str, hover: &str) {
-        ui.add_sized([width, ROW_HEIGHT], Label::new(text).truncate())
-            .on_hover_text(hover);
-    }
-
-    fn rich_text_cell(ui: &mut egui::Ui, width: f32, text: RichText, hover: &str) {
-        ui.add_sized([width, ROW_HEIGHT], Label::new(text).truncate())
-            .on_hover_text(hover);
-    }
-
-    fn confirm_window(&mut self, ctx: &egui::Context) {
-        let Some(targets) = self.confirm_targets.clone() else {
-            return;
-        };
-
-        egui::Window::new("선택한 앱 제거")
-            .collapsible(false)
-            .resizable(true)
-            .default_width(520.0)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "{}개의 Windows 제거 창 실행을 백그라운드로 요청합니다.",
-                    targets.len()
-                ));
-                ui.label(
-                    "제거 창이 떠 있어도 이 앱에서 검색, 선택, 추가 제거를 계속할 수 있습니다.",
-                );
-                ui.separator();
-
-                ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                    for target in &targets {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&target.name).strong());
-                            ui.label(target.launch_mode.label());
-                            ui.label(target.assessment.label());
-                        });
-                        ui.label(RichText::new(&target.assessment.detail).small());
-                        if target.raw_command != target.command {
-                            ui.label(
-                                RichText::new("MSI 설치 명령을 제거 명령으로 변환했습니다.")
-                                    .small(),
+                        if unknown < count {
+                            ui.label(muted(format!(
+                                "약 {}{}",
+                                format_size(kb),
+                                if unknown > 0 { "+" } else { "" }
+                            )))
+                            .on_hover_text(
+                                "등록된 예상 크기의 합계입니다. 크기를 알 수 없는 앱은 제외합니다.",
                             );
                         }
-                        ui.monospace(&target.command)
-                            .on_hover_text(&target.raw_command);
-                        ui.add_space(6.0);
+                        if ui
+                            .selectable_label(self.settings.show_details, "상세")
+                            .clicked()
+                        {
+                            self.settings.show_details = !self.settings.show_details;
+                        }
+                        if ui.button("선택 해제").clicked() {
+                            self.catalog.selected.clear();
+                        }
+                        if count == 1
+                            && outside == 0
+                            && !self.settings.show_details
+                            && let Some(app) = self.catalog.selected_apps().next()
+                        {
+                            let folder = ui.available_width() > 480.;
+                            open_controls(
+                                ui,
+                                app,
+                                folder,
+                                !self.jobs.busy() && self.scan.is_none(),
+                                &mut self.open_notice,
+                            );
+                        }
                     }
-                });
-
-                ui.horizontal(|ui| {
-                    if ui.button("실행").clicked() {
-                        self.confirm_targets = None;
-                        self.start_uninstall(targets.clone());
-                    }
-
-                    if ui.button("취소").clicked() {
-                        self.confirm_targets = None;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ready = !self.catalog.selected.is_empty()
+                            && !self.jobs.busy()
+                            && self.scan.is_none();
+                        let review = egui::Button::new(
+                            RichText::new("제거 대상 검토")
+                                .color(if ready { INK } else { MUTED })
+                                .strong(),
+                        )
+                        .fill(if ready { ACCENT } else { RAISED })
+                        .min_size(Vec2::new(136., 36.));
+                        if ui.add_enabled(ready, review).clicked() {
+                            self.review = Some(Review {
+                                targets: self.catalog.targets(),
+                                mode: UninstallAttemptMode::Default,
+                                off_page: outside,
+                            });
+                        }
+                        if !self.jobs.entries.is_empty()
+                            && ui
+                                .button(format!("작업 {}건", self.jobs.entries.len()))
+                                .clicked()
+                        {
+                            self.show_jobs = true;
+                        }
+                    });
                 });
             });
     }
 
-    fn selected_details(&self, ui: &mut egui::Ui) {
-        if !self.settings.show_details || self.selected_ids.is_empty() {
-            return;
-        }
-
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("선택 상세").strong());
-            ui.label(format!("{}개 선택", self.selected_ids.len()));
-        });
-
-        let selected_apps = self
-            .apps
-            .iter()
-            .filter(|app| self.selected_ids.contains(&app.id))
-            .take(3)
-            .collect::<Vec<_>>();
-
-        for app in selected_apps {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_sized([300.0, 22.0], Label::new(&app.display_name).truncate());
-                ui.add_sized([220.0, 22.0], Label::new(app.publisher_text()).truncate());
-                ui.add_sized([180.0, 22.0], Label::new(app.info_text()).truncate());
-                ui.add_sized(
-                    [220.0, 22.0],
-                    Label::new(self.assessment_for(app).label()).truncate(),
-                )
-                .on_hover_text(&app.uninstall_string);
+    fn screen(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        let before = self.settings.clone();
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(20, 16))
+            .show(ui, |ui| {
+                self.toolbar(ui);
+                ui.add_space(8.);
+                let (visible, reset) = self.catalog.results(&self.settings);
+                let size = self.settings.page_size;
+                let old = self.page_index;
+                self.page_index = if reset {
+                    0
+                } else {
+                    old.min(visible.len().saturating_sub(1) / size)
+                };
+                self.scroll_to_top |= reset || old != self.page_index;
+                let start = self.page_index * size;
+                let page = &visible[start..(start + size).min(visible.len())];
+                let details = self.settings.show_details && !self.catalog.selected.is_empty();
+                let height =
+                    (ui.available_height() - 102. - if details { 84. } else { 0. }).max(100.);
+                self.table(ui, page, height);
+                if details {
+                    self.details(ui);
+                }
+                self.footer(ui, page, visible.len());
             });
+        self.dialogs(&ctx);
+        if before != self.settings
+            || (self.saved != self.settings
+                && self.save_at.is_none()
+                && self.settings_error.is_none())
+        {
+            self.save_at = Some(Instant::now() + Duration::from_millis(400));
         }
-
-        let hidden_count = self.selected_ids.len().saturating_sub(3);
-        if hidden_count > 0 {
-            ui.label(
-                RichText::new(format!(
-                    "외 {hidden_count}개는 제거 확인 창에서 표시됩니다."
-                ))
-                .weak(),
-            );
-        }
-    }
-
-    fn bottom_jobs(&mut self, ui: &mut egui::Ui) {
-        if self.jobs.is_empty() {
-            return;
-        }
-
-        let mut elevated_retry = None;
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("작업 상태").strong());
-            if ui.button("완료 항목 지우기").clicked() {
-                self.jobs.retain(|job| {
-                    matches!(
-                        job.phase,
-                        JobPhase::Launching | JobPhase::Running | JobPhase::Verifying
-                    )
-                });
+        if let Some(at) = self.save_at {
+            if at <= Instant::now() {
+                self.save();
+            } else {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
             }
-        });
-
-        ScrollArea::vertical().max_height(78.0).show(ui, |ui| {
-            for job in self.jobs.iter().rev().take(3) {
-                ui.horizontal(|ui| {
-                    let color = match job.phase {
-                        JobPhase::Launching => Color32::LIGHT_BLUE,
-                        JobPhase::Running => Color32::YELLOW,
-                        JobPhase::Verifying => Color32::LIGHT_BLUE,
-                        JobPhase::StillListed => Color32::LIGHT_GRAY,
-                        JobPhase::Failed => Color32::LIGHT_RED,
-                        JobPhase::VerifiedRemoved => Color32::LIGHT_GREEN,
-                    };
-                    ui.colored_label(color, "●");
-                    ui.add_sized([260.0, 24.0], Label::new(&job.name).truncate());
-                    ui.add_sized([520.0, 24.0], Label::new(&job.status).truncate())
-                        .on_hover_text(&job.status);
-                    if job.elevation_required
-                        && let Some(target) = &job.retry_target
-                        && ui.button("관리자 권한 재시도").clicked()
-                    {
-                        elevated_retry = Some(target.clone());
-                    }
-                });
-            }
-        });
-
-        if let Some(target) = elevated_retry {
-            self.start_elevated_uninstall(target);
         }
     }
 }
-
-fn compare_text(left: &str, right: &str) -> Ordering {
-    left.to_lowercase().cmp(&right.to_lowercase())
-}
-
-fn compare_option_u32(left: Option<u32>, right: Option<u32>) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => left.cmp(&right),
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => Ordering::Equal,
-    }
-}
-
-fn default_column_widths(available: f32) -> ColumnWidths {
-    let version = (available * 0.13).clamp(MIN_VERSION_WIDTH, MAX_VERSION_WIDTH);
-    let info = (available * 0.20).clamp(MIN_INFO_WIDTH, MAX_INFO_WIDTH);
-    let flexible = (available - version - info).max(MIN_APP_WIDTH + MIN_PUBLISHER_WIDTH);
-    ColumnWidths {
-        app: flexible * 0.58,
-        publisher: flexible * 0.42,
-        version,
-        info,
-    }
-}
-
-fn fit_column_widths(widths: ColumnWidths, available: f32) -> ColumnWidths {
-    let min_total = MIN_APP_WIDTH + MIN_PUBLISHER_WIDTH + MIN_VERSION_WIDTH + MIN_INFO_WIDTH;
-    if available <= min_total {
-        let scale = (available / min_total).max(0.5);
-        return ColumnWidths {
-            app: MIN_APP_WIDTH * scale,
-            publisher: MIN_PUBLISHER_WIDTH * scale,
-            version: MIN_VERSION_WIDTH * scale,
-            info: MIN_INFO_WIDTH * scale,
+fn open_controls(
+    ui: &mut egui::Ui,
+    app: &crate::installed_app::InstalledApp,
+    folder: bool,
+    enabled: bool,
+    notice: &mut Option<(String, Color32, Instant)>,
+) {
+    let info = &app.launch;
+    for kind in [Open::App, Open::Folder] {
+        if kind == Open::Folder && (!folder || info.path(kind).is_none()) {
+            continue;
+        }
+        let label = if kind == Open::App {
+            info.label()
+        } else {
+            "폴더 열기"
         };
+        let button = egui::Button::new(RichText::new(label).color(if kind == Open::App {
+            ACCENT
+        } else {
+            TEXT
+        }));
+        let available = info.path(kind).is_some();
+        let response = ui.add_enabled(enabled && available, button);
+        let response = if enabled && available {
+            response.on_hover_ui(|ui| {
+                ui.strong(&app.display_name);
+                ui.label(info.hint(kind));
+            })
+        } else {
+            response.on_disabled_hover_text(if enabled {
+                info.hint(kind)
+            } else {
+                "현재 작업이 끝나면 열 수 있습니다.".into()
+            })
+        };
+        if response.clicked() {
+            let (msg, color) = match info.open(kind) {
+                Ok(()) => (
+                    format!("{} · {label} 요청을 보냈습니다.", app.display_name),
+                    GREEN,
+                ),
+                Err(error) => (format!("{label} 실패 · {error}"), RED),
+            };
+            *notice = Some((msg, color, Instant::now() + Duration::from_secs(5)));
+            ui.ctx().request_repaint();
+        }
     }
-
-    let mut fitted = ColumnWidths {
-        app: widths.app.max(MIN_APP_WIDTH),
-        publisher: widths.publisher.max(MIN_PUBLISHER_WIDTH),
-        version: widths.version.max(MIN_VERSION_WIDTH),
-        info: widths.info.max(MIN_INFO_WIDTH),
-    };
-    let current_total = fitted.app + fitted.publisher + fitted.version + fitted.info;
-    let diff = available - current_total;
-    fitted.app = (fitted.app + diff).max(MIN_APP_WIDTH);
-
-    let overflow = fitted.app + fitted.publisher + fitted.version + fitted.info - available;
-    if overflow > 0.0 {
-        fitted.publisher = (fitted.publisher - overflow).max(MIN_PUBLISHER_WIDTH);
-    }
-
-    fitted
-}
-
-fn clamp_pair_delta(left: f32, right: f32, delta: f32, left_min: f32, right_min: f32) -> f32 {
-    let min_delta = left_min - left;
-    let max_delta = right - right_min;
-    delta.clamp(min_delta, max_delta)
-}
-
-fn page_count(total_count: usize, page_size: usize) -> usize {
-    total_count.div_ceil(page_size.max(1)).max(1)
-}
-
-fn readiness_filter_options() -> [(&'static str, &'static str); 6] {
-    [
-        (FILTER_SELECTABLE, "삭제 가능"),
-        (FILTER_VERIFIED, "검증됨"),
-        (FILTER_SHELL, "셸 검증 제한"),
-        (FILTER_UNSUPPORTED, "실행 불가"),
-        (FILTER_BLOCKED, "제거 제한"),
-        (FILTER_ALL_READINESS, "전체"),
-    ]
-}
-
-fn readiness_filter_label(value: &str) -> &'static str {
-    readiness_filter_options()
-        .iter()
-        .find_map(|(candidate, label)| (*candidate == value).then_some(*label))
-        .unwrap_or("삭제 가능")
 }
 
 impl eframe::App for DeleteControllerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(OUTER_MARGIN_X, OUTER_MARGIN_Y))
-            .show(ui, |ui| {
-                self.drain_scan();
-                self.drain_uninstaller();
-                self.schedule_verification_scans();
-
-                if self.settings != self.saved_settings {
-                    self.page_index = 0;
-                }
-                let visible_indices = self.visible_indices();
-                self.clamp_page(visible_indices.len());
-                let paged_indices = self.paged_indices(&visible_indices);
-
-                self.top_bar(ui, visible_indices.len());
-                ui.separator();
-                self.selection_bar(ui, &paged_indices);
-                ui.separator();
-                self.apps_table(ui, &paged_indices);
-                self.pagination_bar(ui, visible_indices.len());
-                self.selected_details(ui);
-                self.bottom_jobs(ui);
-
-                self.confirm_window(&ctx);
-                self.save_settings_if_changed();
-
-                let verifying = self.jobs.iter().any(|job| job.phase == JobPhase::Verifying);
-                if self.is_scanning || self.active_launch_batches > 0 || verifying {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
-                }
-            });
+        self.screen(ui);
+    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+    }
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        INK.to_normalized_gamma_f32()
     }
 }

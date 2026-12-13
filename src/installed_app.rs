@@ -1,3 +1,66 @@
+use crate::uninstaller::PreparedCommand;
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InstallDate {
+    year: u16,
+    month: u16,
+    day: u16,
+}
+
+impl InstallDate {
+    fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let (year, month, day) = if raw.len() == 8 && raw.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            (&raw[..4], &raw[4..6], &raw[6..])
+        } else {
+            let separator = raw.chars().nth(4)?;
+            if !matches!(separator, '-' | '/' | '.') {
+                return None;
+            }
+            let (year, rest) = raw.split_once(separator)?;
+            let (month, day) = rest.split_once(separator)?;
+            if year.len() != 4
+                || !(1..=2).contains(&month.len())
+                || !(1..=2).contains(&day.len())
+                || ![year, month, day]
+                    .iter()
+                    .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+            {
+                return None;
+            }
+            (year, month, day)
+        };
+
+        let year: u16 = year.parse().ok()?;
+        let month: u16 = month.parse().ok()?;
+        let day: u16 = day.parse().ok()?;
+        let days_in_month = match month {
+            2 if year.is_multiple_of(4)
+                && (!year.is_multiple_of(100) || year.is_multiple_of(400)) =>
+            {
+                29
+            }
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => return None,
+        };
+        (year > 0 && (1..=days_in_month).contains(&day)).then_some(Self { year, month, day })
+    }
+}
+
+impl fmt::Display for InstallDate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{:04}-{:02}-{:02}",
+            self.year, self.month, self.day
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InstalledApp {
     pub id: String,
@@ -6,13 +69,20 @@ pub struct InstalledApp {
     pub version: Option<String>,
     pub install_location: Option<String>,
     pub estimated_size_kb: Option<u32>,
-    pub install_date: Option<String>,
+    pub raw_install_date: Option<String>,
     pub uninstall_string: String,
     pub registry_path: String,
-    pub source_hive: String,
+    pub prepared: PreparedCommand,
+    pub launch: crate::launch::LaunchInfo,
+    size_label: String,
+    date_label: String,
     pub is_system_component: bool,
     pub no_remove: bool,
     search_blob: String,
+    sort_name: String,
+    sort_publisher: Option<String>,
+    sort_version: Option<String>,
+    install_date: Option<InstallDate>,
 }
 
 impl InstalledApp {
@@ -24,19 +94,30 @@ impl InstalledApp {
         version: Option<String>,
         install_location: Option<String>,
         estimated_size_kb: Option<u32>,
-        install_date: Option<String>,
+        raw_install_date: Option<String>,
         uninstall_string: String,
         registry_path: String,
-        source_hive: String,
         is_system_component: bool,
         no_remove: bool,
     ) -> Self {
+        let install_date = raw_install_date.as_deref().and_then(InstallDate::parse);
+        let sort_name = display_name.to_lowercase();
+        let sort_publisher = publisher.as_ref().map(|value| value.to_lowercase());
+        let sort_version = version.as_ref().map(|value| value.to_lowercase());
+        let date_label = install_date
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "-".into());
+        let size_label = estimated_size_kb
+            .map(|kb| format_size(kb.into()))
+            .unwrap_or_else(|| "-".into());
         let search_blob = [
             display_name.as_str(),
             publisher.as_deref().unwrap_or_default(),
             version.as_deref().unwrap_or_default(),
             install_location.as_deref().unwrap_or_default(),
-            install_date.as_deref().unwrap_or_default(),
+            raw_install_date.as_deref().unwrap_or_default(),
+            date_label.as_str(),
+            size_label.as_str(),
             &estimated_size_kb
                 .map(|size| size.to_string())
                 .unwrap_or_default(),
@@ -52,18 +133,41 @@ impl InstalledApp {
             version,
             install_location,
             estimated_size_kb,
-            install_date,
+            raw_install_date,
+            prepared: PreparedCommand::new(&uninstall_string),
+            launch: Default::default(),
+            size_label,
+            date_label,
             uninstall_string,
             registry_path,
-            source_hive,
             is_system_component,
             no_remove,
             search_blob,
+            sort_name,
+            sort_publisher,
+            sort_version,
+            install_date,
         }
     }
 
     pub fn matches_terms(&self, terms: &[String]) -> bool {
         terms.iter().all(|term| self.search_blob.contains(term))
+    }
+
+    pub fn sort_name(&self) -> &str {
+        &self.sort_name
+    }
+
+    pub fn sort_publisher(&self) -> Option<&str> {
+        self.sort_publisher.as_deref()
+    }
+
+    pub fn sort_version(&self) -> Option<&str> {
+        self.sort_version.as_deref()
+    }
+
+    pub fn install_date(&self) -> Option<InstallDate> {
+        self.install_date
     }
 
     pub fn publisher_text(&self) -> &str {
@@ -78,55 +182,23 @@ impl InstalledApp {
         self.install_location.as_deref().unwrap_or("-")
     }
 
-    pub fn size_text(&self) -> String {
-        match self.estimated_size_kb {
-            Some(size_kb) if size_kb >= 1024 * 1024 => {
-                format!("{:.1} GB", size_kb as f32 / 1024.0 / 1024.0)
-            }
-            Some(size_kb) if size_kb >= 1024 => {
-                format!("{:.0} MB", size_kb as f32 / 1024.0)
-            }
-            Some(size_kb) => format!("{size_kb} KB"),
-            None => "-".to_owned(),
-        }
+    pub fn size_text(&self) -> &str {
+        &self.size_label
     }
 
-    pub fn install_date_text(&self) -> String {
-        let Some(raw) = self.install_date.as_deref() else {
-            return "-".to_owned();
-        };
-
-        if raw.len() == 8 && raw.chars().all(|ch| ch.is_ascii_digit()) {
-            format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8])
-        } else {
-            raw.to_owned()
-        }
+    pub fn install_date_text(&self) -> &str {
+        &self.date_label
     }
 
-    pub fn info_text(&self) -> String {
-        let mut parts = Vec::new();
-        let size = self.size_text();
-        if size != "-" {
-            parts.push(size);
-        }
+    pub fn selectable(&self) -> bool {
+        !self.no_remove && self.prepared.assessment.is_selectable()
+    }
+}
 
-        let date = self.install_date_text();
-        if date != "-" {
-            parts.push(date);
-        }
-
-        if self.is_system_component {
-            parts.push("숨김".to_owned());
-        }
-
-        if self.no_remove {
-            parts.push("제거 제한".to_owned());
-        }
-
-        if parts.is_empty() {
-            "-".to_owned()
-        } else {
-            parts.join(" / ")
-        }
+pub fn format_size(kb: u64) -> String {
+    match kb {
+        0..=1023 => format!("{kb} KB"),
+        1024..=1048575 => format!("{:.0} MB", kb as f64 / 1024.0),
+        _ => format!("{:.1} GB", kb as f64 / 1048576.0),
     }
 }

@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
 
 use crate::installed_app::InstalledApp;
 
@@ -23,6 +22,16 @@ pub struct UninstallTarget {
     pub command: String,
     pub launch_mode: CommandLaunchMode,
     pub assessment: UninstallAssessment,
+    pub restricted: bool,
+    pub install_location: Option<String>,
+    pub system_component: bool,
+    direct: Option<Direct>,
+}
+
+impl UninstallTarget {
+    pub fn program(&self) -> Option<&Path> {
+        self.direct.as_ref().map(|d| d.program.as_path())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +43,7 @@ pub struct UninstallAssessment {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UninstallReadiness {
     Verified,
+    Recovered,
     NeedsShell,
     Unsupported,
 }
@@ -45,9 +55,10 @@ impl UninstallAssessment {
 
     pub fn label(&self) -> &'static str {
         match self.status {
-            UninstallReadiness::Verified => "검증됨",
-            UninstallReadiness::NeedsShell => "셸 검증 제한",
-            UninstallReadiness::Unsupported => "실행 불가",
+            UninstallReadiness::Verified => "제거기 확인",
+            UninstallReadiness::NeedsShell => "셸 확인 필요",
+            UninstallReadiness::Recovered => "경로 복구",
+            UninstallReadiness::Unsupported => "제거기 없음",
         }
     }
 }
@@ -67,401 +78,427 @@ impl CommandLaunchMode {
     }
 }
 
-#[derive(Debug)]
-pub enum UninstallEvent {
-    Launching {
-        app_id: String,
-        index: usize,
-        total: usize,
-        name: String,
-    },
-    Launched {
-        app_id: String,
-        name: String,
-        pid: u32,
-    },
-    Exited {
-        app_id: String,
-        name: String,
-        code: Option<i32>,
-    },
-    Failed {
-        app_id: String,
-        name: String,
-        message: String,
-        elevation_required: bool,
-        target: Option<UninstallTarget>,
-    },
-    Done,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninstallAttemptMode {
+    Default,
+    Direct,
+    Shell,
+    ElevatedDirect,
+    ElevatedShell,
+}
+
+impl UninstallAttemptMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "기본 실행",
+            Self::Direct => "직접 실행",
+            Self::Shell => "셸 실행",
+            Self::ElevatedDirect => "관리자 직접",
+            Self::ElevatedShell => "관리자 셸",
+        }
+    }
+}
+#[derive(Clone, Debug)]
+struct Direct {
+    program: PathBuf,
+    args: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedCommand {
+    command: String,
+    direct: Option<Direct>,
+    pub assessment: UninstallAssessment,
+}
+
+impl PreparedCommand {
+    pub(crate) fn program(&self) -> Option<&Path> {
+        self.direct.as_ref().map(|d| d.program.as_path())
+    }
+
+    pub(crate) fn web_app(&self) -> Option<(&Path, &str, &str)> {
+        let direct = self.direct.as_ref()?;
+        let (profile, id) = web_app_args(&direct.args)?;
+        let browser = &direct.program;
+        if !known_browser(browser.parent()?, browser)
+            && web_app_launcher(browser, &direct.args).is_none()
+        {
+            return None;
+        }
+        Some((browser, profile, id))
+    }
+
+    pub fn new(raw: &str) -> Self {
+        let raw = raw.trim();
+        let shell = requires_shell(raw);
+        let mut command = raw.to_owned();
+        let mut recovered = false;
+        let direct = if shell {
+            None
+        } else {
+            parse_direct(raw).and_then(|(program, args)| {
+                let path = resolve_program(program).or_else(|| {
+                    let candidate = web_app_launcher(Path::new(program), args)?;
+                    recovered = candidate.is_file();
+                    recovered.then_some(candidate)
+                })?;
+                let mut args = args.to_owned();
+                if is_msiexec_program(program) {
+                    convert_msi_flag(&mut args);
+                }
+                let path_text = path.to_string_lossy();
+                command = if path_text.contains(' ') {
+                    format!("\"{path_text}\"")
+                } else {
+                    path_text.into_owned()
+                };
+                if !args.is_empty() {
+                    command.push(' ');
+                    command.push_str(&args);
+                }
+                Some(Direct {
+                    program: path,
+                    args,
+                })
+            })
+        };
+        let (status, detail) = if shell {
+            (
+                UninstallReadiness::NeedsShell,
+                "환경 변수나 셸 연산자가 있습니다. 실행할 명령을 확인하세요.",
+            )
+        } else if recovered {
+            (
+                UninstallReadiness::Recovered,
+                "이전 브라우저 경로가 사라졌습니다. 현재 브라우저로 같은 프로필의 웹앱 제거를 요청합니다.",
+            )
+        } else if direct.is_some() {
+            (
+                UninstallReadiness::Verified,
+                "등록된 제거 프로그램을 찾았습니다. 앱을 열려면 별도의 열기 버튼을 사용하세요.",
+            )
+        } else {
+            (
+                UninstallReadiness::Unsupported,
+                "실행 파일을 찾지 못했거나 경로가 올바르지 않습니다.",
+            )
+        };
+        Self {
+            command,
+            direct,
+            assessment: UninstallAssessment {
+                status,
+                detail: detail.into(),
+            },
+        }
+    }
+}
+
+// Chromium web app registrations can outlive a version-specific browser folder.
+// Never substitute a generic setup.exe, another profile or an arbitrary argument.
+fn web_app_args(args: &str) -> Option<(&str, &str)> {
+    let (profile, id) = args
+        .strip_prefix("--profile-directory=")?
+        .split_once(" --uninstall-app-id=")?;
+    let profile = profile
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(profile);
+    if !(profile == "Default"
+        || profile
+            .strip_prefix("Profile ")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+        || id.len() != 32
+        || !id.bytes().all(|c| matches!(c, b'a'..=b'p'))
+    {
+        return None;
+    }
+    Some((profile, id))
+}
+
+fn web_app_launcher(old: &Path, args: &str) -> Option<PathBuf> {
+    web_app_args(args)?;
+    let version = old.parent()?;
+    let parts: Vec<_> = version.file_name()?.to_str()?.split('.').collect();
+    if parts.len() != 4
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let base = version.parent()?;
+    known_browser(base, old).then_some(base.join(old.file_name()?))
+}
+
+fn known_browser(base: &Path, old: &Path) -> bool {
+    for root in ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env::var_os)
+    {
+        for (dir, exe) in [
+            (r"Naver\Naver Whale\Application", "whale.exe"),
+            (r"Google\Chrome\Application", "chrome.exe"),
+            (r"Microsoft\Edge\Application", "msedge.exe"),
+        ] {
+            let dir = PathBuf::from(&root).join(dir);
+            if dir.is_absolute()
+                && dir.as_os_str().eq_ignore_ascii_case(base.as_os_str())
+                && old.file_name().is_some_and(|n| n.eq_ignore_ascii_case(exe))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl From<&InstalledApp> for UninstallTarget {
     fn from(app: &InstalledApp) -> Self {
+        let prepared = &app.prepared;
         Self {
             app_id: app.id.clone(),
             name: app.display_name.clone(),
             raw_command: app.uninstall_string.clone(),
-            command: make_uninstall_command(&app.uninstall_string),
-            launch_mode: launch_mode_for_command(&app.uninstall_string),
-            assessment: assess_uninstall_command(&app.uninstall_string),
+            command: prepared.command.clone(),
+            direct: prepared.direct.clone(),
+            launch_mode: if prepared.direct.is_some() {
+                CommandLaunchMode::Direct
+            } else {
+                CommandLaunchMode::Shell
+            },
+            assessment: prepared.assessment.clone(),
+            restricted: app.no_remove,
+            install_location: app.install_location.clone(),
+            system_component: app.is_system_component,
         }
     }
 }
 
-pub fn spawn_uninstall_queue(targets: Vec<UninstallTarget>, sender: Sender<UninstallEvent>) {
+#[derive(Debug)]
+pub enum UninstallEvent {
+    Launching {
+        index: usize,
+        total: usize,
+        target: Box<UninstallTarget>,
+        mode: UninstallAttemptMode,
+    },
+    Launched {
+        app_id: String,
+        pid: u32,
+    },
+    Exited {
+        app_id: String,
+        code: Option<i32>,
+    },
+    Failed {
+        app_id: String,
+        message: String,
+        elevation_required: bool,
+    },
+    Done,
+}
+
+pub fn spawn_uninstall_queue(
+    targets: Vec<UninstallTarget>,
+    mode: UninstallAttemptMode,
+    sender: Sender<UninstallEvent>,
+) {
     thread::spawn(move || {
         let total = targets.len();
-
         for (index, target) in targets.into_iter().enumerate() {
-            let _ = sender.send(UninstallEvent::Launching {
-                app_id: target.app_id.clone(),
-                index: index + 1,
-                total,
-                name: target.name.clone(),
-            });
-
-            match spawn_target_process(&target, false) {
-                Ok(mut child) => {
-                    let pid = child.id();
-                    let _ = sender.send(UninstallEvent::Launched {
-                        app_id: target.app_id.clone(),
-                        name: target.name.clone(),
-                        pid,
-                    });
-
-                    match child.wait() {
-                        Ok(status) => {
-                            let _ = sender.send(UninstallEvent::Exited {
-                                app_id: target.app_id,
-                                name: target.name,
-                                code: status.code(),
-                            });
-                        }
-                        Err(error) => {
-                            let _ = sender.send(UninstallEvent::Failed {
-                                app_id: target.app_id.clone(),
-                                name: target.name.clone(),
-                                message: error.to_string(),
-                                elevation_required: is_elevation_required_error(&error),
-                                target: Some(target),
-                            });
-                        }
-                    }
-                }
-                Err(error) => {
-                    let elevation_required = is_elevation_required_error(&error);
-                    let _ = sender.send(UninstallEvent::Failed {
-                        app_id: target.app_id.clone(),
-                        name: target.name.clone(),
-                        message: error.to_string(),
-                        elevation_required,
-                        target: elevation_required.then_some(target),
-                    });
-                }
+            if sender
+                .send(UninstallEvent::Launching {
+                    index: index + 1,
+                    total,
+                    target: Box::new(target.clone()),
+                    mode,
+                })
+                .is_err()
+            {
+                return;
             }
-
-            thread::sleep(Duration::from_millis(400));
-        }
-
-        let _ = sender.send(UninstallEvent::Done);
-    });
-}
-
-pub fn spawn_elevated_uninstall(target: UninstallTarget, sender: Sender<UninstallEvent>) {
-    thread::spawn(move || {
-        let _ = sender.send(UninstallEvent::Launching {
-            app_id: target.app_id.clone(),
-            index: 1,
-            total: 1,
-            name: format!("{} (관리자 권한)", target.name),
-        });
-
-        match spawn_target_process(&target, true) {
-            Ok(mut child) => {
-                let pid = child.id();
+            let result = spawn_target_process(&target, mode).and_then(|mut child| {
                 let _ = sender.send(UninstallEvent::Launched {
                     app_id: target.app_id.clone(),
-                    name: target.name.clone(),
-                    pid,
+                    pid: child.id(),
                 });
-
-                match child.wait() {
-                    Ok(status) => {
-                        let _ = sender.send(UninstallEvent::Exited {
-                            app_id: target.app_id,
-                            name: target.name,
-                            code: status.code(),
-                        });
-                    }
-                    Err(error) => {
-                        let _ = sender.send(UninstallEvent::Failed {
-                            app_id: target.app_id.clone(),
-                            name: target.name.clone(),
-                            message: error.to_string(),
-                            elevation_required: is_elevation_required_error(&error),
-                            target: Some(target),
-                        });
-                    }
-                }
-            }
-            Err(error) => {
-                let _ = sender.send(UninstallEvent::Failed {
-                    app_id: target.app_id.clone(),
-                    name: target.name.clone(),
+                child.wait()
+            });
+            let app_id = target.app_id;
+            let event = match result {
+                Ok(status) => UninstallEvent::Exited {
+                    app_id,
+                    code: status.code(),
+                },
+                Err(error) => UninstallEvent::Failed {
+                    app_id,
                     message: error.to_string(),
-                    elevation_required: is_elevation_required_error(&error),
-                    target: Some(target),
-                });
+                    elevation_required: error.raw_os_error() == Some(740),
+                },
+            };
+            if sender.send(event).is_err() {
+                return;
             }
         }
-
         let _ = sender.send(UninstallEvent::Done);
     });
-}
-
-pub fn make_uninstall_command(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if looks_like_msiexec_install(trimmed) {
-        replace_first_msi_install_flag(trimmed)
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-pub fn assess_uninstall_command(raw: &str) -> UninstallAssessment {
-    let command = make_uninstall_command(raw);
-    if command.trim().is_empty() {
-        return UninstallAssessment {
-            status: UninstallReadiness::Unsupported,
-            detail: "제거 명령이 비어 있습니다.".to_owned(),
-        };
-    }
-
-    if launch_mode_for_command(&command) == CommandLaunchMode::Shell {
-        return UninstallAssessment {
-            status: UninstallReadiness::NeedsShell,
-            detail: "환경 변수나 셸 연산자가 있어 실행 전 파일 존재 검증은 제한됩니다.".to_owned(),
-        };
-    }
-
-    let Some((program, _args)) = split_program_and_args(&command) else {
-        return UninstallAssessment {
-            status: UninstallReadiness::Unsupported,
-            detail: "실행할 프로그램을 해석하지 못했습니다.".to_owned(),
-        };
-    };
-
-    if is_known_windows_launcher(&program) || resolve_program(&program).is_some() {
-        return UninstallAssessment {
-            status: UninstallReadiness::Verified,
-            detail: "실행 파일 또는 Windows 제거 런처를 확인했습니다.".to_owned(),
-        };
-    }
-
-    UninstallAssessment {
-        status: UninstallReadiness::Unsupported,
-        detail: format!("실행 파일을 찾지 못했습니다: {program}"),
-    }
 }
 
 fn spawn_target_process(
     target: &UninstallTarget,
-    elevated: bool,
+    mode: UninstallAttemptMode,
 ) -> std::io::Result<std::process::Child> {
-    let mut command = if elevated {
-        build_elevated_process_command(&target.command)
-    } else {
-        build_process_command(&target.command)
-    };
-
-    #[cfg(windows)]
+    crate::scanner::check_registration(target)?;
+    let current = PreparedCommand::new(&target.raw_command);
+    if !current.assessment.is_selectable()
+        || current.command != target.command
+        || current.assessment.status != target.assessment.status
+    {
+        return Err(std::io::Error::other(
+            "제거 경로가 변경되었습니다. 새로고침 후 다시 검토하세요.",
+        ));
+    }
+    if target.restricted
+        && (!crate::maintenance::vendor_allowed(target) || mode != UninstallAttemptMode::Direct)
+    {
+        return Err(std::io::Error::other(
+            "제거 제한 항목은 개별 검토 후 제작사 제거기만 사용할 수 있습니다.",
+        ));
+    }
+    let mut command = build_command(target, mode)?;
     command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-
     command.spawn()
 }
 
-fn build_process_command(command_line: &str) -> Command {
-    if launch_mode_for_command(command_line) == CommandLaunchMode::Shell {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/C", command_line]);
-        return command;
-    }
-
-    let Some((program, args)) = split_program_and_args(command_line) else {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/C", command_line]);
-        return command;
-    };
-
-    let mut command = Command::new(program);
-    command.args(args);
-    command
+fn system_dir() -> PathBuf {
+    PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("System32")
 }
 
-fn build_elevated_process_command(command_line: &str) -> Command {
-    let script = format!(
-        "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/C', {}) -Verb RunAs -Wait -PassThru; if ($null -ne $p.ExitCode) {{ exit $p.ExitCode }}",
-        powershell_single_quoted(command_line)
-    );
-
-    let mut command = Command::new("powershell.exe");
-    command.args([
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        &script,
-    ]);
-    command
-}
-
-fn powershell_single_quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn is_elevation_required_error(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(740) || error.to_string().contains("os error 740")
-}
-
-fn launch_mode_for_command(command_line: &str) -> CommandLaunchMode {
-    if requires_shell(command_line) || split_program_and_args(command_line).is_none() {
-        CommandLaunchMode::Shell
+fn build_command(target: &UninstallTarget, mode: UninstallAttemptMode) -> std::io::Result<Command> {
+    use UninstallAttemptMode::*;
+    let shell = matches!(mode, Shell | ElevatedShell)
+        || (mode == Default && target.launch_mode == CommandLaunchMode::Shell);
+    let (program, args) = if shell && target.assessment.is_selectable() {
+        (
+            system_dir().join("cmd.exe"),
+            format!("/D /S /C \"{}\"", target.command),
+        )
     } else {
-        CommandLaunchMode::Direct
+        let direct = target
+            .direct
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("직접 실행 경로가 없습니다."))?;
+        (direct.program.clone(), direct.args.clone())
+    };
+    if matches!(mode, ElevatedDirect | ElevatedShell) {
+        // Pass values as data. Keep the original Windows argument quoting intact.
+        let mut command = Command::new(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"));
+        command.env("ARM_PROGRAM", program).env("ARM_ARGS", args);
+        command.args(["-NoProfile","-NonInteractive","-Command",
+            "$ErrorActionPreference='Stop'; $opts=@{FilePath=$env:ARM_PROGRAM; Verb='RunAs'; Wait=$true; PassThru=$true}; if($env:ARM_ARGS){$opts.ArgumentList=$env:ARM_ARGS}; $p=Start-Process @opts; exit $p.ExitCode"]);
+        Ok(command)
+    } else {
+        let mut command = Command::new(program);
+        if !args.is_empty() {
+            command.raw_arg(args);
+        }
+        Ok(command)
     }
 }
 
-fn requires_shell(command_line: &str) -> bool {
-    command_line.contains('%')
-        || command_line.contains('&')
-        || command_line.contains('|')
-        || command_line.contains('<')
-        || command_line.contains('>')
-}
-
-fn looks_like_msiexec_install(command: &str) -> bool {
-    let tokens = split_command_line(command);
-    let Some(program) = tokens.first() else {
-        return false;
-    };
-
-    is_msiexec_program(program)
-        && tokens.iter().skip(1).any(|arg| is_msi_install_arg(arg))
-        && !tokens.iter().skip(1).any(|arg| is_msi_uninstall_arg(arg))
-}
-
-fn replace_first_msi_install_flag(command: &str) -> String {
-    let mut tokens = split_command_line(command);
-
-    for arg in tokens.iter_mut().skip(1) {
-        if is_msi_install_arg(arg) {
-            let prefix = &arg[0..1];
-            let suffix = &arg[2..];
-            *arg = format!("{prefix}X{suffix}");
-            break;
+fn requires_shell(line: &str) -> bool {
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            '%' => return true,
+            '&' | '|' | '<' | '>' if !quoted => return true,
+            _ => {}
         }
     }
-
-    join_command_line(&tokens)
+    false
 }
 
-fn split_program_and_args(command: &str) -> Option<(String, Vec<String>)> {
-    let tokens = split_command_line(command);
-    let (program, args) = tokens.split_first()?;
-    (!program.trim().is_empty()).then(|| (program.clone(), args.to_vec()))
+// Split only at the program boundary. Empty arguments and nested quotes belong to the vendor.
+pub(crate) fn parse_direct(line: &str) -> Option<(&str, &str)> {
+    if let Some(quoted) = line.strip_prefix('"') {
+        let (program, rest) = quoted.split_once('"')?;
+        return Some((program, rest.trim_start()));
+    }
+    let end = line.find(char::is_whitespace).unwrap_or(line.len());
+    let first = &line[..end];
+    if Path::new(first).is_absolute() && !first.to_ascii_lowercase().ends_with(".exe") {
+        let lower = line.to_ascii_lowercase();
+        if let Some((offset, _)) = lower.match_indices(".exe").find(|(pos, _)| {
+            let rest = &line[pos + 4..];
+            rest.is_empty() || rest.starts_with(char::is_whitespace)
+        }) {
+            let end = offset + 4;
+            return Some((&line[..end], line[end..].trim_start()));
+        }
+    }
+    (!first.is_empty()).then(|| (first, line[end..].trim_start()))
 }
 
-fn split_command_line(command: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
+fn resolve_program(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_owned());
+    }
+    if program.is_empty() || program.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let name = if path.extension().is_none() {
+        format!("{program}.exe")
+    } else {
+        program.to_owned()
+    };
+    let system = system_dir().join(&name);
+    if system.is_file() {
+        return Some(system);
+    }
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(&name))
+        .find(|p| p.is_file())
+}
 
-    for ch in command.trim().chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-            }
-            ch if ch.is_whitespace() && !in_quotes => {
-                if !current.is_empty() {
-                    tokens.push(current.clone());
-                    current.clear();
+fn convert_msi_flag(args: &mut String) {
+    let mut start = None;
+    let mut quoted = false;
+    let mut flag = None;
+    for (i, ch) in args
+        .char_indices()
+        .chain(std::iter::once((args.len(), ' ')))
+    {
+        if ch.is_whitespace() && !quoted {
+            if let Some(pos) = start.take() {
+                let token = &args[pos..i];
+                let arg = token.trim_matches('"');
+                if is_msi_uninstall_arg(arg) {
+                    return;
+                }
+                if flag.is_none() && is_msi_install_arg(arg) {
+                    flag = Some(pos + usize::from(token.starts_with('"')) + 1);
                 }
             }
-            _ => current.push(ch),
+        } else {
+            start.get_or_insert(i);
+            if ch == '"' {
+                quoted = !quoted;
+            }
         }
     }
-
-    if !current.is_empty() {
-        tokens.push(current);
+    if let Some(pos) = flag {
+        args.replace_range(pos..pos + 1, "X");
     }
-
-    tokens
 }
-
-fn join_command_line(tokens: &[String]) -> String {
-    tokens
-        .iter()
-        .map(|token| {
-            if token.chars().any(char::is_whitespace) || token.contains('"') {
-                format!("\"{}\"", token.replace('"', "\\\""))
-            } else {
-                token.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn is_msiexec_program(program: &str) -> bool {
     let lower = program.replace('/', "\\").to_ascii_lowercase();
     let file_name = lower.rsplit('\\').next().unwrap_or(&lower);
     matches!(file_name, "msiexec" | "msiexec.exe")
-}
-
-fn is_known_windows_launcher(program: &str) -> bool {
-    let lower = program.replace('/', "\\").to_ascii_lowercase();
-    let file_name = lower.rsplit('\\').next().unwrap_or(&lower);
-    matches!(
-        file_name,
-        "msiexec"
-            | "msiexec.exe"
-            | "rundll32"
-            | "rundll32.exe"
-            | "control"
-            | "control.exe"
-            | "powershell"
-            | "powershell.exe"
-            | "pwsh"
-            | "pwsh.exe"
-            | "wscript"
-            | "wscript.exe"
-            | "cscript"
-            | "cscript.exe"
-    )
-}
-
-fn resolve_program(program: &str) -> Option<PathBuf> {
-    let program_path = Path::new(program);
-    if program_path.is_absolute() || program.contains('\\') || program.contains('/') {
-        return program_path.exists().then(|| program_path.to_path_buf());
-    }
-
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(program);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-
-        if Path::new(program).extension().is_none() {
-            let exe_candidate = dir.join(format!("{program}.exe"));
-            if exe_candidate.exists() {
-                return Some(exe_candidate);
-            }
-        }
-    }
-
-    None
 }
 
 fn is_msi_install_arg(arg: &str) -> bool {
@@ -476,15 +513,47 @@ fn is_msi_uninstall_arg(arg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CommandLaunchMode, UninstallReadiness, assess_uninstall_command, launch_mode_for_command,
-        make_uninstall_command,
-    };
+    use super::*;
+    use std::fs;
 
+    #[test]
+    fn redirects_only_scoped_web_app_commands() {
+        let root = std::path::PathBuf::from(env::var_os("ProgramFiles").unwrap())
+            .join(r"Naver\Naver Whale\Application");
+        let old = root.join(r"3.22.1.0\whale.exe");
+        let args = r#"--profile-directory="Profile 1" --uninstall-app-id=abcdefghijklmnopabcdefghijklmnop"#;
+        assert_eq!(web_app_launcher(&old, args), Some(root.join("whale.exe")));
+        for bad in [
+            format!("{args} --extra"),
+            args.replace("Profile 1", ".."),
+            args.replace("abcdefghijklmnop", "000"),
+            args.replace("uninstall-app-id", "app-id"),
+        ] {
+            assert!(web_app_launcher(&old, &bad).is_none());
+        }
+        for bad in [
+            root.join(r"3.22.1.0\uninstall.exe"),
+            root.join(r"old\whale.exe"),
+            PathBuf::from(r"C:\Temp\3.22.1.0\whale.exe"),
+        ] {
+            assert!(web_app_launcher(&bad, args).is_none());
+        }
+    }
+
+    fn make_uninstall_command(raw: &str) -> String {
+        PreparedCommand::new(raw).command
+    }
+    fn assess_uninstall_command(raw: &str) -> UninstallAssessment {
+        PreparedCommand::new(raw).assessment
+    }
     #[test]
     fn converts_msiexec_install_to_uninstall() {
         let command = make_uninstall_command("MsiExec.exe /I{ABC-123}");
-        assert_eq!(command, "MsiExec.exe /X{ABC-123}");
+        assert!(
+            command
+                .to_ascii_lowercase()
+                .ends_with("msiexec.exe /x{abc-123}")
+        );
     }
 
     #[test]
@@ -507,18 +576,62 @@ mod tests {
 
     #[test]
     fn uses_direct_launch_for_plain_executables() {
+        assert!(!requires_shell(r#""C:\App\uninstall.exe" /remove"#));
+    }
+
+    #[test]
+    fn recovers_unquoted_program_files_path() {
+        let program_path = std::env::temp_dir()
+            .join("wadc split path test")
+            .join("Nested App")
+            .join("uninstall tool.exe");
+        fs::create_dir_all(program_path.parent().expect("program should have parent"))
+            .expect("test dir should be created");
+        fs::write(&program_path, []).expect("test executable marker should be created");
+
+        let command = format!("{} -Uninstall", program_path.display());
+        let (program, args) = parse_direct(&command).expect("command should split");
+
+        assert_eq!(program, program_path.display().to_string());
+        assert_eq!(args, "-Uninstall");
+
+        let _ = fs::remove_file(&program_path);
+        let _ = fs::remove_dir(
+            std::env::temp_dir()
+                .join("wadc split path test")
+                .join("Nested App"),
+        );
+    }
+
+    #[test]
+    fn quotes_recovered_unquoted_program_path() {
+        let program_path = std::env::temp_dir()
+            .join("wadc command normalize test")
+            .join("Nested App")
+            .join("uninstall tool.exe");
+        fs::create_dir_all(program_path.parent().expect("program should have parent"))
+            .expect("test dir should be created");
+        fs::write(&program_path, []).expect("test executable marker should be created");
+
+        let command = format!("{} -Uninstall", program_path.display());
         assert_eq!(
-            launch_mode_for_command(r#""C:\App\uninstall.exe" /remove"#),
-            CommandLaunchMode::Direct
+            make_uninstall_command(&command),
+            format!(r#""{}" -Uninstall"#, program_path.display())
+        );
+
+        let _ = fs::remove_file(&program_path);
+        let _ = fs::remove_dir(
+            std::env::temp_dir()
+                .join("wadc command normalize test")
+                .join("Nested App"),
         );
     }
 
     #[test]
     fn falls_back_to_shell_for_environment_expansion() {
-        assert_eq!(
-            launch_mode_for_command(r#"%ProgramFiles%\App\uninstall.exe /remove"#),
-            CommandLaunchMode::Shell
-        );
+        assert!(requires_shell(
+            r#"%ProgramFiles%\App\uninstall.exe /remove"#
+        ));
     }
 
     #[test]
@@ -532,5 +645,27 @@ mod tests {
     fn marks_shell_commands_as_limited_verification() {
         let assessment = assess_uninstall_command(r#"%ProgramFiles%\App\uninstall.exe /remove"#);
         assert_eq!(assessment.status, UninstallReadiness::NeedsShell);
+    }
+
+    #[test]
+    fn quoted_paths_and_vendor_arguments_survive() {
+        let raw = r#""C:\A & B\tool.exe" /remove "" "a \"b\"" "#;
+        assert!(!requires_shell(raw));
+        assert_eq!(
+            parse_direct(raw),
+            Some((r"C:\A & B\tool.exe", r#"/remove "" "a \"b\"" "#))
+        );
+        assert!(requires_shell("one.exe & two.exe"));
+        assert!(parse_direct("\"unclosed").is_none());
+        assert!(resolve_program(r"C:\Windows").is_none());
+    }
+    #[test]
+    fn only_change_the_msi_action() {
+        let mut line = r#"/I{TEST} NAME="a /i b" """#.to_owned();
+        convert_msi_flag(&mut line);
+        assert_eq!(line, r#"/X{TEST} NAME="a /i b" """#);
+        let mut line = "/I /X{TEST}".to_owned();
+        convert_msi_flag(&mut line);
+        assert_eq!(line, "/I /X{TEST}");
     }
 }
